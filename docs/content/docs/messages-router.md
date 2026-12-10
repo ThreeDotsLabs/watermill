@@ -29,7 +29,7 @@ At the beginning you need to implement `HandlerFunc`:
 
 Next, you have to add a new handler with `Router.AddHandler`:
 
-{{% load-snippet-partial file="src-link/message/router.go" first_line_contains="// AddHandler" last_line_contains=") {" padding_after="0" %}}
+{{% load-snippet-partial file="src-link/message/router.go" first_line_contains="// AddHandler" last_line_contains=") *Handler {" padding_after="0" %}}
 
 See an example usage from [Getting Started]({{< ref "/learn/getting-started#using-messages-router" >}}):
 {{% load-snippet-partial file="src-link/_examples/basic/3-router/main.go" first_line_contains="// AddHandler returns a handler" last_line_contains="return h(message)" padding_after="3" %}}
@@ -38,7 +38,7 @@ See an example usage from [Getting Started]({{< ref "/learn/getting-started#usin
 
 Not every handler will produce new messages. You can add this kind of handler by using `Router.AddConsumerHandler`:
 
-{{% load-snippet-partial file="src-link/message/router.go" first_line_contains="// AddConsumerHandler" last_line_contains=") {" padding_after="0" %}}
+{{% load-snippet-partial file="src-link/message/router.go" first_line_contains="// AddConsumerHandler" last_line_contains=") *Handler {" padding_after="0" %}}
 
 ## Ack
 
@@ -82,7 +82,7 @@ If the timeout is reached, `Close()` will return an error. The publishers are cl
 ## Adding handler after the router has started
 
 You can add a new handler while the router is already running.
-To do that, you need to call `AddConsumerHandler` or `AddHandler` and call `RunHandlers`.
+To do that, you need to call `AddConsumerHandler`, `AddHandler` or `AddSubscription` and call `RunHandlers`.
 
 {{% load-snippet-partial file="src-link/message/router.go" first_line_contains="// RunHandlers" last_line_contains="func (r *Router) RunHandlers" padding_after="0" %}}
 
@@ -96,6 +96,24 @@ If you call `Stop()` from the handler's own function, don't wait for `Stopped()`
 Please keep in mind, that router will be closed when there are no running handlers.
 
 {{% load-snippet-partial file="src-link/message/router.go" first_line_contains="// Stop" last_line_contains="func (h *Handler) Stop()" padding_after="0" %}}
+
+## Switching the handler of a subscription
+
+You can change how a subscription processes messages without stopping it.
+
+First, add handlers to the router's catalog with `RegisterHandler` or `RegisterConsumerHandler`. It doesn't subscribe to any topic.
+Next, add a subscription that uses one of them with `AddSubscription`, and call `SetSubscriptionHandler` to switch to another one:
+
+{{% load-snippet-partial file="src-link/message/router.go" first_line_contains="// SetSubscriptionHandler" last_line_contains="func (r *Router) SetSubscriptionHandler" padding_after="0" %}}
+
+Handlers added with `AddHandler` and `AddConsumerHandler` are in the catalog until their subscription stops.
+Their name is also the ID of the subscription, so you can switch them in the same way.
+
+Handlers added with `RegisterHandler` and `AddHandler` can be used only by subscriptions with a publisher.
+
+To switch several subscriptions together, use `SetSubscriptionsHandler`: it switches all of them or none.
+
+A handler that no subscription uses can be removed from the catalog with `UnregisterHandler`.
 
 ## Execution models
 

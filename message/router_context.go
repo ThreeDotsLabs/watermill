@@ -14,6 +14,12 @@ const (
 	publishTopicKey   ctxKey = "publish_topic"
 )
 
+// selectedHandlerKey is the context key of the handler chosen for a message of the subscription.
+// It's separate for each subscription, as a message's context can come from a message of another one.
+type selectedHandlerKey struct {
+	subscription *handler
+}
+
 func valFromCtx(ctx context.Context, key ctxKey) string {
 	val, ok := ctx.Value(key).(string)
 	if !ok {
@@ -22,7 +28,18 @@ func valFromCtx(ctx context.Context, key ctxKey) string {
 	return val
 }
 
+func (h *handler) contextWithSelectedHandler(ctx context.Context, selected *catalogHandler) context.Context {
+	ctx = context.WithValue(ctx, handlerNameKey, selected.name)
+	return context.WithValue(ctx, selectedHandlerKey{h}, selected)
+}
+
+func (h *handler) selectedHandlerFromCtx(ctx context.Context) (*catalogHandler, bool) {
+	selected, ok := ctx.Value(selectedHandlerKey{h}).(*catalogHandler)
+	return selected, ok
+}
+
 // HandlerNameFromCtx returns the name of the message handler in the router that consumed the message.
+// When the handler of a subscription was switched, it's the handler chosen for this message.
 func HandlerNameFromCtx(ctx context.Context) string {
 	return valFromCtx(ctx, handlerNameKey)
 }

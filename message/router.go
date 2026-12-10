@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pkg/errors"
@@ -18,6 +20,22 @@ var (
 	// ErrOutputInNoPublisherHandler happens when a handler func returned some messages in a no-publisher handler.
 	// todo: maybe change the handler func signature in no-publisher handler so that there's no possibility for this
 	ErrOutputInNoPublisherHandler = errors.New("returned output messages in a handler without publisher")
+
+	// ErrDuplicateSubscriptionID happens when a subscription with the same ID already exists.
+	ErrDuplicateSubscriptionID = errors.New("subscription ID already in use")
+
+	// ErrUnknownSubscription happens when there is no subscription with the given ID.
+	ErrUnknownSubscription = errors.New("unknown subscription")
+
+	// ErrUnknownHandler happens when there is no handler with the given name in the catalog.
+	ErrUnknownHandler = errors.New("unknown handler")
+
+	// ErrPublisherRequired happens when a handler that can produce messages is selected for a subscription
+	// without a publisher.
+	ErrPublisherRequired = errors.New("handler requires a subscription with a publisher")
+
+	// ErrHandlerInUse happens when a handler is removed from the catalog while a subscription uses it.
+	ErrHandlerInUse = errors.New("handler is used by a subscription")
 )
 
 // HandlerFunc is function called when message is received.
@@ -111,6 +129,7 @@ func newRouter(config RouterConfig, logger watermill.LoggerAdapter) *Router {
 		config: config,
 
 		handlers: map[string]*handler{},
+		catalog:  map[string]*catalogHandler{},
 
 		handlersWg: &sync.WaitGroup{},
 
@@ -121,6 +140,7 @@ func newRouter(config RouterConfig, logger watermill.LoggerAdapter) *Router {
 
 		middlewaresLock: &sync.RWMutex{},
 		handlersLock:    &sync.RWMutex{},
+		catalogLock:     &sync.RWMutex{},
 
 		closingInProgressCh: make(chan struct{}),
 		closedCh:            make(chan struct{}),
@@ -132,8 +152,10 @@ func newRouter(config RouterConfig, logger watermill.LoggerAdapter) *Router {
 }
 
 type middleware struct {
-	Handler       HandlerMiddleware
-	HandlerName   string
+	Handler HandlerMiddleware
+	// subscription is the one the middleware was added to, nil for router level middlewares.
+	// It's not the subscription's ID, as a later subscription can reuse it.
+	subscription  *handler
 	IsRouterLevel bool
 }
 
@@ -149,8 +171,18 @@ type Router struct {
 
 	plugins []RouterPlugin
 
+	// handlers are the router's subscriptions by ID.
+	// The map is modified with both handlersLock and catalogLock held, so either of them is enough to read it.
 	handlers     map[string]*handler
 	handlersLock *sync.RWMutex
+
+	// catalog holds the handlers that subscriptions can use, by name (protected by catalogLock).
+	//
+	// It has its own lock, as handlersLock is held while the router is closing and waiting for running messages.
+	// With handlersLock, a handler function switching a subscription at that time would block until CloseTimeout.
+	// When both locks are needed, handlersLock is locked first.
+	catalog     map[string]*catalogHandler
+	catalogLock *sync.RWMutex
 
 	// publishers of started handlers, closed in Close() (protected by handlersLock)
 	publishers []Publisher
@@ -194,27 +226,37 @@ func (r *Router) AddMiddleware(m ...HandlerMiddleware) {
 }
 
 func (r *Router) addRouterLevelMiddleware(m ...HandlerMiddleware) {
+	r.middlewaresLock.Lock()
+	defer r.middlewaresLock.Unlock()
 	for _, handlerMiddleware := range m {
 		middleware := middleware{
 			Handler:       handlerMiddleware,
-			HandlerName:   "",
 			IsRouterLevel: true,
 		}
 		r.middlewares = append(r.middlewares, middleware)
 	}
 }
 
-func (r *Router) addHandlerLevelMiddleware(handlerName string, m ...HandlerMiddleware) {
+func (r *Router) addHandlerLevelMiddleware(subscription *handler, m ...HandlerMiddleware) {
 	r.middlewaresLock.Lock()
 	defer r.middlewaresLock.Unlock()
 	for _, handlerMiddleware := range m {
 		middleware := middleware{
 			Handler:       handlerMiddleware,
-			HandlerName:   handlerName,
+			subscription:  subscription,
 			IsRouterLevel: false,
 		}
 		r.middlewares = append(r.middlewares, middleware)
 	}
+}
+
+func (r *Router) removeHandlerLevelMiddlewares(subscription *handler) {
+	r.middlewaresLock.Lock()
+	defer r.middlewaresLock.Unlock()
+
+	r.middlewares = slices.DeleteFunc(r.middlewares, func(m middleware) bool {
+		return m.subscription == subscription
+	})
 }
 
 // AddPlugin adds a new plugin to the router.
@@ -243,18 +285,22 @@ func (r *Router) AddSubscriberDecorators(dec ...SubscriberDecorator) {
 	r.subscriberDecorators = append(r.subscriberDecorators, dec...)
 }
 
-// Handlers returns all registered handlers.
+// Handlers returns all handlers from the catalog: the registered ones and the ones added together with a subscription.
 func (r *Router) Handlers() map[string]HandlerFunc {
+	r.catalogLock.RLock()
+	defer r.catalogLock.RUnlock()
+
 	handlers := map[string]HandlerFunc{}
 
-	for handlerName, handler := range r.handlers {
+	for handlerName, handler := range r.catalog {
 		handlers[handlerName] = handler.handlerFunc
 	}
 
 	return handlers
 }
 
-// DuplicateHandlerNameError is sent in a panic when you try to add a second handler with the same name.
+// DuplicateHandlerNameError happens when you try to add a second handler with the same name.
+// RegisterHandler and RegisterConsumerHandler return it, AddHandler and AddConsumerHandler send it in a panic.
 type DuplicateHandlerNameError struct {
 	HandlerName string
 }
@@ -263,9 +309,201 @@ func (d DuplicateHandlerNameError) Error() string {
 	return fmt.Sprintf("handler with name %s already exists", d.HandlerName)
 }
 
+// catalogHandler is a handler that subscriptions can use.
+type catalogHandler struct {
+	name        string
+	handlerFunc HandlerFunc
+
+	// isConsumer is true for handlers that don't produce messages, so they don't need a publisher.
+	isConsumer bool
+}
+
+func newConsumerCatalogHandler(name string, handlerFunc NoPublishHandlerFunc) *catalogHandler {
+	return &catalogHandler{
+		name: name,
+		handlerFunc: func(msg *Message) ([]*Message, error) {
+			return nil, handlerFunc(msg)
+		},
+		isConsumer: true,
+	}
+}
+
+// RegisterHandler adds a handler to the catalog, without subscribing to any topic.
+// Use the handler in subscriptions with AddSubscription and SetSubscriptionHandler.
+//
+// name must be unique among all handlers in the catalog, otherwise DuplicateHandlerNameError is returned.
+func (r *Router) RegisterHandler(name string, fn HandlerFunc) error {
+	return r.registerHandler(&catalogHandler{name: name, handlerFunc: fn})
+}
+
+// RegisterConsumerHandler adds a handler that does not return any messages to the catalog,
+// without subscribing to any topic.
+// It can be used in subscriptions with and without a publisher.
+//
+// name must be unique among all handlers in the catalog, otherwise DuplicateHandlerNameError is returned.
+func (r *Router) RegisterConsumerHandler(name string, fn NoPublishHandlerFunc) error {
+	return r.registerHandler(newConsumerCatalogHandler(name, fn))
+}
+
+func (r *Router) registerHandler(newHandler *catalogHandler) error {
+	r.logger.Info("Registering handler", watermill.LogFields{
+		"handler_name": newHandler.name,
+	})
+
+	r.catalogLock.Lock()
+	defer r.catalogLock.Unlock()
+
+	if _, ok := r.catalog[newHandler.name]; ok {
+		return DuplicateHandlerNameError{newHandler.name}
+	}
+
+	r.catalog[newHandler.name] = newHandler
+
+	return nil
+}
+
+// UnregisterHandler removes a handler from the catalog.
+//
+// A handler that a subscription uses can't be removed until the subscription switches to another one or stops,
+// otherwise ErrHandlerInUse is returned. Handlers added with AddHandler and AddConsumerHandler are used by their own
+// subscription, and are removed when it stops.
+func (r *Router) UnregisterHandler(name string) error {
+	r.logger.Info("Unregistering handler", watermill.LogFields{
+		"handler_name": name,
+	})
+
+	// Subscriptions select handlers and stop with catalogLock held, so none of them can start using the handler
+	// before it's removed.
+	r.catalogLock.Lock()
+	defer r.catalogLock.Unlock()
+
+	handler, ok := r.catalog[name]
+	if !ok {
+		return errors.Wrapf(ErrUnknownHandler, "cannot unregister handler %s", name)
+	}
+
+	for id, h := range r.handlers {
+		if h.selected.Load() == handler {
+			return errors.Wrapf(ErrHandlerInUse, "cannot unregister handler %s used by subscription %s", name, id)
+		}
+	}
+
+	delete(r.catalog, name)
+
+	return nil
+}
+
+// AddSubscription adds a new subscription that processes messages with a handler from the catalog.
+// The handler can be changed later with SetSubscriptionHandler.
+//
+// id must be unique among all subscriptions, including the ones added by AddHandler and AddConsumerHandler.
+//
+// publisher can be nil if the subscription uses only consumer handlers.
+//
+// If subscription is added while router is already running, you need to explicitly call RunHandlers().
+func (r *Router) AddSubscription(
+	id string,
+	subscribeTopic string,
+	subscriber Subscriber,
+	publishTopic string,
+	publisher Publisher,
+	handlerName string,
+) (*Handler, error) {
+	r.logger.Info("Adding subscription", watermill.LogFields{
+		"subscription_id": id,
+		"handler_name":    handlerName,
+		"topic":           subscribeTopic,
+	})
+
+	r.handlersLock.Lock()
+	defer r.handlersLock.Unlock()
+
+	r.catalogLock.Lock()
+	defer r.catalogLock.Unlock()
+
+	if _, ok := r.handlers[id]; ok {
+		return nil, errors.Wrapf(ErrDuplicateSubscriptionID, "cannot add subscription %s", id)
+	}
+
+	selected, err := r.selectHandler(handlerName, hasPublisher(publisher))
+	if err != nil {
+		return nil, errors.Wrapf(err, "cannot use handler %s in subscription %s", handlerName, id)
+	}
+
+	return r.addSubscription(id, subscribeTopic, subscriber, publishTopic, publisher, selected), nil
+}
+
+// SetSubscriptionHandler changes the handler of a subscription to another one from the catalog.
+// id is the ID passed to AddSubscription, or the handler name passed to AddHandler or AddConsumerHandler.
+//
+// The subscription is not stopped, and its publisher and middlewares (with their state) stay the same.
+//
+// SetSubscriptionHandler doesn't wait for messages that are being processed: they are finished by the previous handler.
+// Messages delivered after it returns are processed by the new one.
+//
+// The handler is chosen once for each received message, and the message keeps it through middlewares, also when they
+// replace its context. When a middleware passes on another message instead, the handler is taken from that message's
+// context, so msg.CopyWithContext() keeps it, and msg.Copy() gets the subscription's current handler.
+func (r *Router) SetSubscriptionHandler(id string, handlerName string) error {
+	return r.SetSubscriptionsHandler([]string{id}, handlerName)
+}
+
+// SetSubscriptionsHandler changes the handler of several subscriptions at once, as SetSubscriptionHandler does for one.
+// Either all of them are switched, or none is and the error for the first one that can't be switched is returned.
+//
+// The subscriptions are checked and switched with catalogLock held, so no other change to the catalog or to the
+// subscriptions can happen between the check and the switch, and nothing sees only some of them switched.
+func (r *Router) SetSubscriptionsHandler(ids []string, handlerName string) error {
+	r.logger.Info("Setting subscriptions handler", watermill.LogFields{
+		"subscription_ids": ids,
+		"handler_name":     handlerName,
+	})
+
+	r.catalogLock.Lock()
+	defer r.catalogLock.Unlock()
+
+	subscriptions := make([]*handler, 0, len(ids))
+	var selected *catalogHandler
+	for _, id := range ids {
+		h, ok := r.handlers[id]
+		if !ok {
+			return errors.Wrapf(ErrUnknownSubscription, "cannot set handler of subscription %s", id)
+		}
+
+		var err error
+		selected, err = r.selectHandler(handlerName, h.hasPublisher)
+		if err != nil {
+			return errors.Wrapf(err, "cannot use handler %s in subscription %s", handlerName, id)
+		}
+
+		subscriptions = append(subscriptions, h)
+	}
+
+	for _, h := range subscriptions {
+		h.selected.Store(selected)
+	}
+
+	return nil
+}
+
+// selectHandler returns the handler from the catalog, if a subscription with or without a publisher can use it.
+// It must be called with catalogLock held.
+func (r *Router) selectHandler(handlerName string, hasPublisher bool) (*catalogHandler, error) {
+	selected, ok := r.catalog[handlerName]
+	if !ok {
+		return nil, ErrUnknownHandler
+	}
+	if !selected.isConsumer && !hasPublisher {
+		return nil, ErrPublisherRequired
+	}
+
+	return selected, nil
+}
+
 // AddHandler adds a new handler.
 //
-// handlerName must be unique. For now, it is used only for debugging.
+// handlerName must be unique. It is the name of the handler in the catalog and the ID of its subscription.
+// The handler is removed from the catalog when the subscription stops.
 //
 // subscribeTopic is a topic from which handler will receive messages.
 //
@@ -283,22 +521,64 @@ func (r *Router) AddHandler(
 	publisher Publisher,
 	handlerFunc HandlerFunc,
 ) *Handler {
+	return r.addHandler(subscribeTopic, subscriber, publishTopic, publisher, &catalogHandler{
+		name:        handlerName,
+		handlerFunc: handlerFunc,
+	})
+}
+
+// addHandler adds a handler to the catalog together with a subscription that uses it.
+func (r *Router) addHandler(
+	subscribeTopic string,
+	subscriber Subscriber,
+	publishTopic string,
+	publisher Publisher,
+	newHandler *catalogHandler,
+) *Handler {
 	r.logger.Info("Adding handler", watermill.LogFields{
-		"handler_name": handlerName,
+		"handler_name": newHandler.name,
 		"topic":        subscribeTopic,
 	})
 
 	r.handlersLock.Lock()
 	defer r.handlersLock.Unlock()
 
-	if _, ok := r.handlers[handlerName]; ok {
-		panic(DuplicateHandlerNameError{handlerName})
+	r.catalogLock.Lock()
+	defer r.catalogLock.Unlock()
+
+	if _, ok := r.catalog[newHandler.name]; ok {
+		panic(DuplicateHandlerNameError{newHandler.name})
+	}
+	if _, ok := r.handlers[newHandler.name]; ok {
+		panic(errors.Wrapf(ErrDuplicateSubscriptionID, "cannot add handler %s", newHandler.name))
+	}
+
+	r.catalog[newHandler.name] = newHandler
+
+	h := r.addSubscription(newHandler.name, subscribeTopic, subscriber, publishTopic, publisher, newHandler)
+	h.handler.addedCatalogHandler = newHandler
+
+	return h
+}
+
+// addSubscription adds a subscription with an unused ID.
+// It must be called with handlersLock and catalogLock held.
+func (r *Router) addSubscription(
+	id string,
+	subscribeTopic string,
+	subscriber Subscriber,
+	publishTopic string,
+	publisher Publisher,
+	selected *catalogHandler,
+) *Handler {
+	if publisher == nil {
+		publisher = disabledPublisher{}
 	}
 
 	publisherName, subscriberName := internal.StructName(publisher), internal.StructName(subscriber)
 
 	newHandler := &handler{
-		name:   handlerName,
+		name:   id,
 		logger: r.logger,
 
 		subscriber:     subscriber,
@@ -308,8 +588,7 @@ func (r *Router) AddHandler(
 		publisher:     publisher,
 		publishTopic:  publishTopic,
 		publisherName: publisherName,
-
-		handlerFunc: handlerFunc,
+		hasPublisher:  hasPublisher(publisher),
 
 		runningHandlersWg:     r.runningHandlersWg,
 		runningHandlersWgLock: r.runningHandlersWgLock,
@@ -321,8 +600,10 @@ func (r *Router) AddHandler(
 		stopped:   make(chan struct{}),
 	}
 
+	newHandler.selected.Store(selected)
+
 	r.handlersWg.Add(1)
-	r.handlers[handlerName] = newHandler
+	r.handlers[id] = newHandler
 
 	return &Handler{
 		router:  r,
@@ -333,7 +614,8 @@ func (r *Router) AddHandler(
 // AddConsumerHandler adds a new handler that does not return any messages.
 // It can publish messages by directly using a Publisher.
 //
-// handlerName must be unique. For now, it is used only for debugging.
+// handlerName must be unique. It is the name of the handler in the catalog and the ID of its subscription.
+// The handler is removed from the catalog when the subscription stops.
 //
 // subscribeTopic is a topic from which handler will receive messages.
 //
@@ -346,17 +628,20 @@ func (r *Router) AddConsumerHandler(
 	subscriber Subscriber,
 	handlerFunc NoPublishHandlerFunc,
 ) *Handler {
-	handlerFuncAdapter := func(msg *Message) ([]*Message, error) {
-		return nil, handlerFunc(msg)
-	}
-
-	return r.AddHandler(handlerName, subscribeTopic, subscriber, "", disabledPublisher{}, handlerFuncAdapter)
+	return r.addHandler(
+		subscribeTopic,
+		subscriber,
+		"",
+		disabledPublisher{},
+		newConsumerCatalogHandler(handlerName, handlerFunc),
+	)
 }
 
 // AddNoPublisherHandler adds a new handler.
 // This handler cannot return messages.
 //
-// handlerName must be unique. For now, it is used only for debugging.
+// handlerName must be unique. It is the name of the handler in the catalog and the ID of its subscription.
+// The handler is removed from the catalog when the subscription stops.
 //
 // subscribeTopic is a topic from which handler will receive messages.
 //
@@ -484,12 +769,20 @@ func (r *Router) RunHandlers(ctx context.Context) error {
 			logger.Info("Subscriber stopped", nil)
 
 			r.handlersLock.Lock()
+			r.catalogLock.Lock()
 			delete(r.handlers, name)
+			// The handler may have been unregistered, and its name used again for another one.
+			if h.addedCatalogHandler != nil && r.catalog[name] == h.addedCatalogHandler {
+				delete(r.catalog, name)
+			}
+			r.catalogLock.Unlock()
 			if len(r.handlers) == 0 && !r.allHandlersStoppedClosed {
 				close(r.allHandlersStopped)
 				r.allHandlersStoppedClosed = true
 			}
 			r.handlersLock.Unlock()
+
+			r.removeHandlerLevelMiddlewares(h)
 
 			logger.Trace("Removed subscriber from r.handlers", nil)
 
@@ -666,6 +959,7 @@ func (r *Router) IsClosed() bool {
 }
 
 type handler struct {
+	// name is the ID of the subscription. The name of the handler that processes messages is in selected.
 	name   string
 	logger watermill.LoggerAdapter
 
@@ -676,8 +970,16 @@ type handler struct {
 	publisher     Publisher
 	publishTopic  string
 	publisherName string
+	// hasPublisher is kept separately, as publisher is replaced with a decorated one when the subscription starts.
+	hasPublisher bool
 
-	handlerFunc HandlerFunc
+	// selected is the handler for newly received messages.
+	selected atomic.Pointer[catalogHandler]
+	// messagesInProgress has the handler chosen for each message that is being processed (*Message to
+	// *catalogHandler). Unlike the message's context, middlewares can't replace it.
+	messagesInProgress sync.Map
+	// addedCatalogHandler is the handler added to the catalog together with this subscription, if any.
+	addedCatalogHandler *catalogHandler
 
 	runningHandlersWg     *sync.WaitGroup
 	runningHandlersWgLock *sync.Mutex
@@ -701,11 +1003,13 @@ func (h *handler) run(ctx context.Context, middlewares []middleware) {
 		"topic":           h.subscribeTopic,
 	})
 
-	middlewareHandler := h.handlerFunc
+	// Middlewares wrap handleWithSelected instead of a specific handler, so they are not recreated (and don't lose
+	// their state) when the handler is switched.
+	middlewareHandler := HandlerFunc(h.handleWithSelected)
 	// first added middlewares should be executed first (so should be at the top of call stack)
 	for i := len(middlewares) - 1; i >= 0; i-- {
 		currentMiddleware := middlewares[i]
-		isValidHandlerLevelMiddleware := currentMiddleware.HandlerName == h.name
+		isValidHandlerLevelMiddleware := currentMiddleware.subscription == h
 		if currentMiddleware.IsRouterLevel || isValidHandlerLevelMiddleware {
 			middlewareHandler = currentMiddleware.Handler(middlewareHandler)
 		}
@@ -744,7 +1048,7 @@ func (h *Handler) AddMiddleware(m ...HandlerMiddleware) {
 		"handlerName": handler.name,
 	})
 
-	h.router.addHandlerLevelMiddleware(handler.name, m...)
+	h.router.addHandlerLevelMiddleware(handler, m...)
 }
 
 // Started returns channel which is stopped when handler is running.
@@ -801,7 +1105,7 @@ func (r *Router) decorateHandlerSubscriber(h *handler) error {
 	// it goes before other decorators, so that they may take advantage of these values
 	messageTransform := func(msg *Message) {
 		if msg != nil {
-			h.addHandlerContext(msg)
+			h.addHandlerContext(h.selected.Load().name, msg)
 		}
 	}
 	sub, err = MessageTransformSubscriberDecorator(messageTransform)(sub)
@@ -820,12 +1124,12 @@ func (r *Router) decorateHandlerSubscriber(h *handler) error {
 }
 
 // addHandlerContext enriches the context with values that are relevant within this handler's context.
-func (h *handler) addHandlerContext(messages ...*Message) {
+func (h *handler) addHandlerContext(handlerName string, messages ...*Message) {
 	for i, msg := range messages {
 		ctx := msg.Context()
 
-		if h.name != "" {
-			ctx = context.WithValue(ctx, handlerNameKey, h.name)
+		if handlerName != "" {
+			ctx = context.WithValue(ctx, handlerNameKey, handlerName)
 		}
 		if h.publisherName != "" {
 			ctx = context.WithValue(ctx, publisherNameKey, h.publisherName)
@@ -873,7 +1177,14 @@ func (h *handler) handleClose(ctx context.Context) {
 func (h *handler) handleMessage(msg *Message, handler HandlerFunc) {
 	defer h.runningHandlersWg.Done()
 	defer h.runningMessagesWg.Done()
-	msgFields := watermill.LogFields{"message_uuid": msg.UUID, "handler_name": h.name}
+
+	// The handler is chosen once per message, so switching it doesn't affect messages that are already in middlewares.
+	selected := h.selected.Load()
+	h.messagesInProgress.Store(msg, selected)
+	defer h.messagesInProgress.Delete(msg)
+	msg.SetContext(h.contextWithSelectedHandler(msg.Context(), selected))
+
+	msgFields := watermill.LogFields{"message_uuid": msg.UUID, "handler_name": selected.name}
 
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -897,7 +1208,7 @@ func (h *handler) handleMessage(msg *Message, handler HandlerFunc) {
 		return
 	}
 
-	h.addHandlerContext(producedMessages...)
+	h.addHandlerContext(selected.name, producedMessages...)
 
 	if err := h.publishProducedMessages(producedMessages, msgFields); err != nil {
 		h.logger.Error("Publishing produced messages failed", err, nil)
@@ -907,6 +1218,31 @@ func (h *handler) handleMessage(msg *Message, handler HandlerFunc) {
 
 	msg.Ack()
 	h.logger.Trace("Message acked", msgFields)
+}
+
+// handleWithSelected calls the handler that was chosen for the message before it was passed to middlewares.
+func (h *handler) handleWithSelected(msg *Message) ([]*Message, error) {
+	selected := h.selectedForMessage(msg)
+
+	if inCtx, _ := h.selectedHandlerFromCtx(msg.Context()); inCtx != selected {
+		// a middleware replaced the message's context, so the handler would not find its name there
+		msg.SetContext(h.contextWithSelectedHandler(msg.Context(), selected))
+	}
+
+	return selected.handlerFunc(msg)
+}
+
+func (h *handler) selectedForMessage(msg *Message) *catalogHandler {
+	if selected, ok := h.messagesInProgress.Load(msg); ok {
+		return selected.(*catalogHandler)
+	}
+
+	// a middleware passed on another message, which has the chosen handler only if it has the received message's context
+	if selected, ok := h.selectedHandlerFromCtx(msg.Context()); ok {
+		return selected
+	}
+
+	return h.selected.Load()
 }
 
 func (h *handler) publishProducedMessages(producedMessages Messages, msgFields watermill.LogFields) error {
@@ -932,6 +1268,12 @@ func (h *handler) publishProducedMessages(producedMessages Messages, msgFields w
 	}
 
 	return nil
+}
+
+// hasPublisher returns false when publisher, as passed to the router (not decorated), can't publish messages.
+func hasPublisher(publisher Publisher) bool {
+	_, disabled := publisher.(disabledPublisher)
+	return publisher != nil && !disabled
 }
 
 type disabledPublisher struct{}
