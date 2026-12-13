@@ -56,3 +56,24 @@ func TestDelayOnError(t *testing.T) {
 	_, _ = m.Middleware(errHandler)(msg)
 	assert.Equal(t, "10s", getDelayFor(msg))
 }
+
+func TestDelayOnError_fractional_multiplier(t *testing.T) {
+	m := middleware.DelayOnError{
+		InitialInterval: time.Second,
+		MaxInterval:     time.Second * 10,
+		Multiplier:      1.5,
+	}
+
+	msg := message.NewMessage("1", []byte("test"))
+
+	errHandler := func(msg *message.Message) ([]*message.Message, error) {
+		return nil, errors.New("error")
+	}
+
+	expectedDelays := []string{"1s", "1.5s", "2.25s", "3.375s"}
+
+	for _, expected := range expectedDelays {
+		_, _ = m.Middleware(errHandler)(msg)
+		assert.Equal(t, expected, msg.Metadata.Get(delay.DelayedForKey))
+	}
+}
