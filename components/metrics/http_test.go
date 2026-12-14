@@ -52,6 +52,22 @@ func TestCreateRegistryAndServeHTTP_unknown_endpoint(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 }
 
+func TestCreateRegistryAndServeHTTP_method_not_allowed(t *testing.T) {
+	_, cancel := metrics.CreateRegistryAndServeHTTP(":8092")
+	defer cancel()
+	waitServerReady(t, "http://localhost:8092")
+	resp, err := http.DefaultClient.Post("http://localhost:8092/metrics", "text/plain", nil)
+	if resp != nil {
+		defer func() { _ = resp.Body.Close() }()
+	}
+
+	if err != nil {
+		t.Fatal(errors.Wrap(err, "call to metrics endpoint failed"))
+	}
+	assert.NotNil(t, resp)
+	assert.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode)
+}
+
 // server might have small delay before being able to server traffic
 func waitServerReady(t *testing.T, addr string) {
 	for i := 0; i < 50; i++ {

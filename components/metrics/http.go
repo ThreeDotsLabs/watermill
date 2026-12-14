@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -19,15 +18,12 @@ func CreateRegistryAndServeHTTP(addr string) (registry *prometheus.Registry, can
 // ServeHTTP establishes an HTTP server that exposes the /metrics endpoint for Prometheus at the given address.
 // It takes an existing Prometheus registry and returns a canceling function that ends the server.
 func ServeHTTP(addr string, registry *prometheus.Registry) (cancel func()) {
-	router := chi.NewRouter()
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
 
-	handler := promhttp.HandlerFor(registry, promhttp.HandlerOpts{})
-	router.Get("/metrics", func(w http.ResponseWriter, r *http.Request) {
-		handler.ServeHTTP(w, r)
-	})
 	server := http.Server{
 		Addr:    addr,
-		Handler: router,
+		Handler: mux,
 	}
 
 	go func() {
