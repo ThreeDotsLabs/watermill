@@ -32,9 +32,9 @@ type ExpiringKeyRepository interface {
 
 // KeyForgetter may be implemented by an [ExpiringKeyRepository].
 // [Deduplicator.Middleware] calls Forget when the handler returns an error
-// so that a nacked message can be processed on redelivery.
+// or panics so that a nacked message can be processed on redelivery.
 // Repositories that do not implement KeyForgetter keep the key until it expires,
-// and a redelivered message after a handler error is treated as a duplicate.
+// and a redelivered message after a handler error or panic is treated as a duplicate.
 type KeyForgetter interface {
 	Forget(ctx context.Context, key string) error
 }
@@ -120,12 +120,12 @@ func applyDefaultsToDeduplicator(d *Deduplicator) *Deduplicator {
 // that drops similar messages in a given time window.
 //
 // The message key is recorded before the handler runs so concurrent
-// duplicates are dropped. If the handler returns an error and Repository
-// implements [KeyForgetter], the key is forgotten so a redelivered
-// message is processed instead of acknowledged as a duplicate.
+// duplicates are dropped. If the handler returns an error or panics and
+// Repository implements [KeyForgetter], the key is forgotten so a
+// redelivered message is processed instead of acknowledged as a duplicate.
 func (d *Deduplicator) Middleware(h message.HandlerFunc) message.HandlerFunc {
 	d = applyDefaultsToDeduplicator(d)
-	return func(msg *message.Message) ([]*message.Message, error) {
+	return func(msg *message.Message) (produced []*message.Message, err error) {
 		key, err := d.KeyFactory(msg)
 		if err != nil {
 			return nil, err
@@ -141,11 +141,20 @@ func (d *Deduplicator) Middleware(h message.HandlerFunc) message.HandlerFunc {
 			return nil, nil
 		}
 
-		produced, err := h(msg)
-		if err != nil {
-			if forgetErr := d.forgetKey(msg, key); forgetErr != nil {
-				return produced, fmt.Errorf("%w (forget deduplication key: %v)", err, forgetErr)
+		succeeded := false
+		defer func() {
+			if succeeded {
+				return
 			}
+			forgetErr := d.forgetKey(msg, key)
+			if forgetErr != nil && err != nil {
+				err = fmt.Errorf("%w (forget deduplication key: %v)", err, forgetErr)
+			}
+		}()
+
+		produced, err = h(msg)
+		if err == nil {
+			succeeded = true
 		}
 		return produced, err
 	}

@@ -241,6 +241,58 @@ func TestDeduplicatorMiddleware_HandlerErrorAllowsRedelivery(t *testing.T) {
 	assert.Equal(t, 2, attempts, "message processed successfully should still be deduplicated")
 }
 
+func TestDeduplicatorMiddleware_HandlerPanicAllowsRedelivery(t *testing.T) {
+	t.Parallel()
+
+	d := &middleware.Deduplicator{Timeout: time.Second}
+	attempts := 0
+	h := d.Middleware(func(msg *message.Message) ([]*message.Message, error) {
+		attempts++
+		if attempts == 1 {
+			panic("temporary panic")
+		}
+		return nil, nil
+	})
+
+	func() {
+		defer func() {
+			recovered := recover()
+			require.Equal(t, "temporary panic", recovered)
+		}()
+		_, _ = h(message.NewMessage("first", []byte("order-panic")))
+		t.Fatal("handler panic should propagate")
+	}()
+
+	_, err := h(message.NewMessage("redelivery", []byte("order-panic")))
+	require.NoError(t, err)
+	assert.Equal(t, 2, attempts, "redelivered message should reach the handler after a panic")
+
+	_, err = h(message.NewMessage("duplicate-after-success", []byte("order-panic")))
+	require.NoError(t, err)
+	assert.Equal(t, 2, attempts, "message processed successfully after a panic should still be deduplicated")
+}
+
+func TestDeduplicatorMiddleware_RecovererOutsideDeduplicatorAllowsRedelivery(t *testing.T) {
+	t.Parallel()
+
+	d := &middleware.Deduplicator{Timeout: time.Second}
+	attempts := 0
+	h := middleware.Recoverer(d.Middleware(func(msg *message.Message) ([]*message.Message, error) {
+		attempts++
+		if attempts == 1 {
+			panic("temporary panic")
+		}
+		return nil, nil
+	}))
+
+	_, err := h(message.NewMessage("first", []byte("order-recoverer")))
+	require.Error(t, err)
+
+	_, err = h(message.NewMessage("redelivery", []byte("order-recoverer")))
+	require.NoError(t, err)
+	assert.Equal(t, 2, attempts, "Recoverer outside Deduplicator should still allow redelivery after a panic")
+}
+
 func TestDeduplicatorMiddleware_SuccessStillDeduplicatesRedelivery(t *testing.T) {
 	t.Parallel()
 
