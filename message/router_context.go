@@ -27,8 +27,9 @@ func HandlerNameFromCtx(ctx context.Context) string {
 	return valFromCtx(ctx, handlerNameKey)
 }
 
-// PublisherNameFromCtx returns the name of the message publisher type that published the message in the router.
+// PublisherNameFromCtx returns the name of the publisher configured for the current router handler.
 // For example, for Kafka it will be `kafka.Publisher`.
+// It returns an empty string for handlers registered with [Router.AddConsumerHandler].
 func PublisherNameFromCtx(ctx context.Context) string {
 	return valFromCtx(ctx, publisherNameKey)
 }

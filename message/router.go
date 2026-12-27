@@ -295,7 +295,10 @@ func (r *Router) AddHandler(
 		panic(DuplicateHandlerNameError{handlerName})
 	}
 
-	publisherName, subscriberName := internal.StructName(publisher), internal.StructName(subscriber)
+	var publisherName string
+	if _, disabled := publisher.(disabledPublisher); !disabled {
+		publisherName = internal.StructName(publisher)
+	}
 
 	newHandler := &handler{
 		name:   handlerName,
@@ -303,7 +306,7 @@ func (r *Router) AddHandler(
 
 		subscriber:     subscriber,
 		subscribeTopic: subscribeTopic,
-		subscriberName: subscriberName,
+		subscriberName: internal.StructName(subscriber),
 
 		publisher:     publisher,
 		publishTopic:  publishTopic,
@@ -827,9 +830,9 @@ func (h *handler) addHandlerContext(messages ...*Message) {
 		if h.name != "" {
 			ctx = context.WithValue(ctx, handlerNameKey, h.name)
 		}
-		if h.publisherName != "" {
-			ctx = context.WithValue(ctx, publisherNameKey, h.publisherName)
-		}
+		// Replace any publisher name inherited from a previous handler.
+		// An empty name lets middleware use its own publisher for consumer handlers.
+		ctx = context.WithValue(ctx, publisherNameKey, h.publisherName)
 		if h.subscriberName != "" {
 			ctx = context.WithValue(ctx, subscriberNameKey, h.subscriberName)
 		}
