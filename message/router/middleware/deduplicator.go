@@ -30,6 +30,15 @@ type ExpiringKeyRepository interface {
 	IsDuplicate(ctx context.Context, key string) (ok bool, err error)
 }
 
+// KeyForgetter may be implemented by an [ExpiringKeyRepository].
+// [Deduplicator.Middleware] calls Forget when the handler returns an error
+// so that a nacked message can be processed on redelivery.
+// Repositories that do not implement KeyForgetter keep the key until it expires,
+// and a redelivered message after a handler error is treated as a duplicate.
+type KeyForgetter interface {
+	Forget(ctx context.Context, key string) error
+}
+
 // MessageHasher returns a short tag that describes
 // a message. The tag should be unique per message,
 // but avoiding hash collisions entirely is not practical
@@ -109,18 +118,50 @@ func applyDefaultsToDeduplicator(d *Deduplicator) *Deduplicator {
 
 // Middleware returns the [message.HandlerMiddleware]
 // that drops similar messages in a given time window.
+//
+// The message key is recorded before the handler runs so concurrent
+// duplicates are dropped. If the handler returns an error and Repository
+// implements [KeyForgetter], the key is forgotten so a redelivered
+// message is processed instead of acknowledged as a duplicate.
 func (d *Deduplicator) Middleware(h message.HandlerFunc) message.HandlerFunc {
 	d = applyDefaultsToDeduplicator(d)
 	return func(msg *message.Message) ([]*message.Message, error) {
-		isDuplicate, err := d.IsDuplicate(msg)
+		key, err := d.KeyFactory(msg)
+		if err != nil {
+			return nil, err
+		}
+
+		ctx, cancel := context.WithTimeout(msg.Context(), d.Timeout)
+		isDuplicate, err := d.Repository.IsDuplicate(ctx, key)
+		cancel()
 		if err != nil {
 			return nil, err
 		}
 		if isDuplicate {
 			return nil, nil
 		}
-		return h(msg)
+
+		produced, err := h(msg)
+		if err != nil {
+			if forgetErr := d.forgetKey(msg, key); forgetErr != nil {
+				return produced, fmt.Errorf("%w (forget deduplication key: %v)", err, forgetErr)
+			}
+		}
+		return produced, err
 	}
+}
+
+func (d *Deduplicator) forgetKey(msg *message.Message, key string) error {
+	forgetter, ok := d.Repository.(KeyForgetter)
+	if !ok {
+		return nil
+	}
+
+	// Use a fresh timeout: the handler may have outlived the IsDuplicate deadline,
+	// and the message context may already be canceled after a nack path.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(msg.Context()), d.Timeout)
+	defer cancel()
+	return forgetter.Forget(ctx, key)
 }
 
 type mapExpiringKeyRepository struct {
@@ -175,6 +216,15 @@ func (kr *mapExpiringKeyRepository) IsDuplicate(
 	kr.tags[key] = time.Now().Add(kr.window)
 	kr.mu.Unlock()
 	return false, nil
+}
+
+// Forget removes key so a later IsDuplicate call does not treat it as seen.
+// It is used by [Deduplicator.Middleware] after a handler error.
+func (kr *mapExpiringKeyRepository) Forget(ctx context.Context, key string) error {
+	kr.mu.Lock()
+	delete(kr.tags, key)
+	kr.mu.Unlock()
+	return nil
 }
 
 func (kr *mapExpiringKeyRepository) cleanOutLoop(ctx context.Context, ticker *time.Ticker) {
