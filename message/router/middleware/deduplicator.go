@@ -31,8 +31,10 @@ type ExpiringKeyRepository interface {
 }
 
 // KeyForgetter may be implemented by an [ExpiringKeyRepository].
-// [Deduplicator.Middleware] calls Forget when the handler returns an error
-// or panics so that a nacked message can be processed on redelivery.
+// For custom repositories, [Deduplicator.Middleware] calls Forget when the
+// handler returns an error or panics so that a nacked message can be processed
+// on redelivery. Forget is key-only cleanup: the interface cannot distinguish
+// a failed handler's reservation from one made after its expiry.
 // Repositories that do not implement KeyForgetter keep the key until it expires,
 // and a redelivered message after a handler error or panic is treated as a duplicate.
 type KeyForgetter interface {
@@ -119,10 +121,11 @@ func applyDefaultsToDeduplicator(d *Deduplicator) *Deduplicator {
 // Middleware returns the [message.HandlerMiddleware]
 // that drops similar messages in a given time window.
 //
-// The message key is recorded before the handler runs so concurrent
-// duplicates are dropped. If the handler returns an error or panics and
-// Repository implements [KeyForgetter], the key is forgotten so a
-// redelivered message is processed instead of acknowledged as a duplicate.
+// The message key is recorded before the handler runs so duplicates within
+// the retention window are dropped. If the handler returns an error or panics,
+// the built-in map repository forgets only that handler's reservation.
+// For other repositories implementing [KeyForgetter], the key is forgotten
+// so a redelivered message can be processed.
 func (d *Deduplicator) Middleware(h message.HandlerFunc) message.HandlerFunc {
 	d = applyDefaultsToDeduplicator(d)
 	return func(msg *message.Message) (produced []*message.Message, err error) {
@@ -131,8 +134,15 @@ func (d *Deduplicator) Middleware(h message.HandlerFunc) message.HandlerFunc {
 			return nil, err
 		}
 
+		mapRepo, isMapRepo := d.Repository.(*mapExpiringKeyRepository)
+		var isDuplicate bool
+		var generation uint64
 		ctx, cancel := context.WithTimeout(msg.Context(), d.Timeout)
-		isDuplicate, err := d.Repository.IsDuplicate(ctx, key)
+		if isMapRepo {
+			isDuplicate, generation = mapRepo.reserve(key)
+		} else {
+			isDuplicate, err = d.Repository.IsDuplicate(ctx, key)
+		}
 		cancel()
 		if err != nil {
 			return nil, err
@@ -144,6 +154,10 @@ func (d *Deduplicator) Middleware(h message.HandlerFunc) message.HandlerFunc {
 		succeeded := false
 		defer func() {
 			if succeeded {
+				return
+			}
+			if isMapRepo {
+				mapRepo.forgetReservation(key, generation)
 				return
 			}
 			forgetErr := d.forgetKey(msg, key)
@@ -173,10 +187,16 @@ func (d *Deduplicator) forgetKey(msg *message.Message, key string) error {
 	return forgetter.Forget(ctx, key)
 }
 
+type mapKeyReservation struct {
+	expires    time.Time
+	generation uint64
+}
+
 type mapExpiringKeyRepository struct {
-	window time.Duration
-	mu     *sync.Mutex
-	tags   map[string]time.Time
+	window     time.Duration
+	mu         *sync.Mutex
+	tags       map[string]mapKeyReservation
+	generation uint64
 }
 
 // NewMapExpiringKeyRepository returns a memory store
@@ -200,7 +220,7 @@ func NewMapExpiringKeyRepository(window time.Duration) (ExpiringKeyRepository, e
 	kr := &mapExpiringKeyRepository{
 		window: window,
 		mu:     &sync.Mutex{},
-		tags:   make(map[string]time.Time),
+		tags:   make(map[string]mapKeyReservation),
 	}
 	ticker := time.NewTicker(window / 2)
 
@@ -212,23 +232,41 @@ func (kr *mapExpiringKeyRepository) IsDuplicate(
 	ctx context.Context,
 	key string,
 ) (bool, error) {
+	alreadySeen, _ := kr.reserve(key)
+	return alreadySeen, nil
+}
+
+// reserve records a key and its generation atomically, so a handler can
+// remove its own reservation without removing a later one for the same key.
+func (kr *mapExpiringKeyRepository) reserve(key string) (bool, uint64) {
 	kr.mu.Lock()
+	defer kr.mu.Unlock()
 	_, alreadySeen := kr.tags[key]
 	if alreadySeen {
 		// NOTE: could also check if key expires.After(t)
 		// and remove it for exact expiration
 		// instead of fuzzy until-next clean up expiration
 		// but this should not be needed for most use cases.
-		kr.mu.Unlock()
-		return true, nil
+		return true, 0
 	}
-	kr.tags[key] = time.Now().Add(kr.window)
-	kr.mu.Unlock()
-	return false, nil
+	kr.generation++
+	kr.tags[key] = mapKeyReservation{
+		expires:    time.Now().Add(kr.window),
+		generation: kr.generation,
+	}
+	return false, kr.generation
 }
 
-// Forget removes key so a later IsDuplicate call does not treat it as seen.
-// It is used by [Deduplicator.Middleware] after a handler error.
+func (kr *mapExpiringKeyRepository) forgetReservation(key string, generation uint64) {
+	kr.mu.Lock()
+	defer kr.mu.Unlock()
+	if reservation, ok := kr.tags[key]; ok && reservation.generation == generation {
+		delete(kr.tags, key)
+	}
+}
+
+// Forget unconditionally removes key so a later IsDuplicate call does not
+// treat it as seen. Middleware uses reservation-specific cleanup instead.
 func (kr *mapExpiringKeyRepository) Forget(ctx context.Context, key string) error {
 	kr.mu.Lock()
 	delete(kr.tags, key)
@@ -251,8 +289,8 @@ func (kr *mapExpiringKeyRepository) cleanOut(tagsBefore time.Time) {
 	kr.mu.Lock()
 	defer kr.mu.Unlock()
 
-	for hash, expires := range kr.tags {
-		if expires.Before(tagsBefore) {
+	for hash, reservation := range kr.tags {
+		if reservation.expires.Before(tagsBefore) {
 			delete(kr.tags, hash)
 		}
 	}
