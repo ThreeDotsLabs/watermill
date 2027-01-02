@@ -63,6 +63,7 @@ const (
 // IMPORTANT: Delay doesn't work with all Pub/Subs! Using it won't have any effect on Pub/Subs that don't support it.
 // See the list of supported Pub/Subs in the documentation: https://watermill.io/advanced/delayed-messages/
 func Message(msg *message.Message, delay Delay) {
-	msg.Metadata.Set(DelayedUntilKey, delay.time.Format(time.RFC3339))
+	// RFC3339 would drop the fraction of a second, so the message would be delivered up to a second too early.
+	msg.Metadata.Set(DelayedUntilKey, delay.time.Format(time.RFC3339Nano))
 	msg.Metadata.Set(DelayedForKey, delay.duration.String())
 }
